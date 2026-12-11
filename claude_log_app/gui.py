@@ -553,12 +553,23 @@ class MainWindow(Gtk.Window):
         self.logview.show_session(s)
 
     # -- manual signals ------------------------------------------------------
+    def _bot_extra(self, s) -> dict:
+        """{"bot": name} for the selected session if known: GROKBOT_BOT from the
+        running process, else what the watcher remembered while it ran."""
+        if s is None:
+            return {}
+        bot = sessions.proc_bot(s.pid) if s.running else ""
+        if not bot:
+            bot = (self.watcher.state["seen"].get(s.session_id) or {}).get("bot", "")
+        return {"bot": bot} if bot else {}
+
     def _manual_signal(self, _btn, kind):
         s = self._selected_session()
         note = self.note.get_text().strip()
         sig = signals.make_signal(kind, note, session=s.session_id if s else "",
                                   name=s.name if s else "", cwd=s.cwd if s else "",
-                                  pid=s.pid if s and s.running else None, source="user")
+                                  pid=s.pid if s and s.running else None, source="user",
+                                  **self._bot_extra(s))
         try:
             proc = signals.emit(sig, self.cfg)
             if proc:

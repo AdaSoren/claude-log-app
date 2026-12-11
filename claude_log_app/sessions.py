@@ -30,7 +30,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from . import paths
 
@@ -288,17 +288,123 @@ def cmdline_has_print(pid: Optional[int]) -> bool:
     return any(a.decode("utf-8", "replace") in _PRINT_FLAGS for a in args[1:])
 
 
+def read_cmdline(pid: Optional[int]) -> List[str]:
+    """Arguments of /proc/<pid>/cmdline (read only), [] if unreadable."""
+    if not pid:
+        return []
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            raw = f.read()
+    except (OSError, ValueError):
+        return []
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a != b""]
+
+
+def proc_env(pid: Optional[int], name: str) -> str:
+    """One variable from /proc/<pid>/environ (read only), "" if missing or unreadable."""
+    if not pid:
+        return ""
+    try:
+        with open(f"/proc/{int(pid)}/environ", "rb") as f:
+            raw = f.read()
+    except (OSError, ValueError):        # includes PermissionError / FileNotFoundError
+        return ""
+    prefix = name.encode() + b"="
+    for item in raw.split(b"\0"):
+        if item.startswith(prefix):
+            return item[len(prefix):].decode("utf-8", "replace")
+    return ""
+
+
+def proc_bot(pid: Optional[int]) -> str:
+    """The Grok Bot that started this Claude process: GROKBOT_BOT in its environment."""
+    return proc_env(pid, "GROKBOT_BOT").strip().lower()
+
+
+# Programs that host an interactive Claude session: IDE integrations (Rider and other
+# JetBrains IDEs, VS Code, Cursor) and Agent Client Protocol adapters (claude-acp).
+# Matched against the program path / name of the process and its ancestors only,
+# never against prompt text.
+_IDE_HOST_RE = re.compile(
+    r"(^|[/\\ ._-])(jetbrains|rider|idea|intellij|pycharm|webstorm|goland|clion|phpstorm|"
+    r"rubymine|datagrip|vscode|vscode-server|cursor|acp)([/\\ ._-]|$)"
+    r"|claude-acp|agent-acp|agentclientprotocol|claude-code-acp|\.vscode|vscode-",
+    re.I)
+_MAX_PROGRAM_ARG = 256     # longer arguments are prompt text or JSON settings
+
+
+def _looks_like_ide_host(args: List[str]) -> bool:
+    for a in args[:4]:
+        if not a or len(a) > _MAX_PROGRAM_ARG or "\n" in a or a.startswith("-"):
+            continue
+        if _IDE_HOST_RE.search(a):
+            return True
+    return False
+
+
+def ide_hosted(pid: Optional[int], max_depth: int = 12) -> bool:
+    """True if the process or one of its ancestors is an IDE / ACP host.
+
+    Rider starts Claude through claude-agent-acp (node), whose Claude runs from
+    .../Rider.../acp-agents/claude-acp/.../claude with --input-format stream-json
+    and entrypoint "sdk-ts", so it looks like an SDK job otherwise.
+    """
+    if not pid:
+        return False
+    cur = int(pid)
+    for _ in range(max_depth):
+        if cur <= 1:
+            return False
+        if _looks_like_ide_host(read_cmdline(cur)):
+            return True
+        parent = parent_pid(cur)
+        if not parent or parent == cur:
+            return False
+        cur = parent
+    return False
+
+
+def _arg_value(args: List[str], flag: str) -> str:
+    for i, a in enumerate(args):
+        if a == flag and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith(flag + "="):
+            return a[len(flag) + 1:]
+    return ""
+
+
+def acp_style_cmdline(pid: Optional[int]) -> bool:
+    """True for a Claude driven over a stream-json protocol without -p, as IDE/ACP
+    hosts and the Agent SDK do (not a plain `claude -p` job)."""
+    args = read_cmdline(pid)
+    if not args:
+        return False
+    if any(a in _PRINT_FLAGS for a in args[1:]):
+        return False
+    return _arg_value(args[1:], "--input-format") == "stream-json"
+
+
 def classify(s: Session) -> str:
     """HEADLESS, INTERACTIVE, or "" (unknown) for a running session.
 
-    Headless: entrypoint "sdk-*" in the session json, or -p / --print on the
-    process command line, or entrypoint "sdk-*" in the log. Interactive: any
-    other entrypoint ("cli", IDE values). Unknown: no entrypoint anywhere.
+    Interactive first: the process or an ancestor is an IDE / ACP host (Rider,
+    JetBrains, VS Code, Cursor, claude-acp), or it is driven over stream-json
+    input without -p (IDE/ACP/SDK protocol), or its entrypoint is "sdk-ts"
+    (Claude Agent SDK, which is how the IDE adapters run Claude).
+    Headless: -p / --print on the command line, or entrypoint "sdk-cli"
+    (`claude -p`) in the session json or the log.
+    Interactive: any other entrypoint ("cli", IDE values). Unknown: nothing known.
     """
-    json_mode = entrypoint_mode(s.raw.get("entrypoint") or "")
+    if ide_hosted(s.pid) or acp_style_cmdline(s.pid):
+        return INTERACTIVE
+    json_ep = (s.raw.get("entrypoint") or "").strip()
+    log_ep = log_entrypoint(s.log_path).strip()
+    if "sdk-ts" in (json_ep, log_ep):
+        return INTERACTIVE
+    json_mode = entrypoint_mode(json_ep)
     if json_mode == HEADLESS or cmdline_has_print(s.pid):
         return HEADLESS
-    log_mode = entrypoint_mode(log_entrypoint(s.log_path))
+    log_mode = entrypoint_mode(log_ep)
     if log_mode == HEADLESS:
         return HEADLESS
     return json_mode or log_mode

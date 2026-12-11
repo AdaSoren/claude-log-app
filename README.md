@@ -161,16 +161,26 @@ Agent SDK program. Interactive sessions (terminal `claude`, Rider and other IDE 
 get none of them, since closing or leaving those is normal. `pattern` signals, the
 buttons and `grokbot-signal` still work for every session. How a session is classified:
 
-- **headless** if the session file's `entrypoint` starts with `sdk` (`claude -p` writes
-  `sdk-cli`), or the process command line (`/proc/<pid>/cmdline`, read only) has a `-p` or
-  `--print` argument, or the log entries carry an `sdk*` entrypoint;
+- **interactive** first, if the process or one of its ancestors (up to 12 levels, read
+  from `/proc/<pid>/cmdline`) is an IDE or ACP host: Rider / other JetBrains IDEs, VS Code,
+  Cursor, or an Agent Client Protocol adapter such as `claude-acp`. Only the program names
+  and paths of the first few arguments are checked, never prompt text. Rider's `claude-acp`
+  runs Claude from `.../Rider.../acp-agents/claude-acp/.../claude --input-format stream-json`
+  with entrypoint `sdk-ts` and no log, which used to look like an SDK job, so closing Rider
+  sent `ended`;
+- **interactive** also if Claude is driven over `--input-format stream-json` without `-p`
+  (how IDE / ACP hosts and the Agent SDK talk to it), or the entrypoint is `sdk-ts`;
+- **headless** if the process command line has a `-p` or `--print` argument, or the session
+  file's or the log's `entrypoint` is `sdk-cli` (`claude -p`) or another `sdk*` value;
 - **interactive** if the entrypoint is anything else (`cli` for the terminal, the IDE's own
   value);
 - **unknown** if there is no entrypoint anywhere (e.g. an IDE session with no log). Unknown
   counts as not headless.
 
 The session file's `kind` is `"interactive"` even for `claude -p`, so it is not used. The
-result is stored as `mode` in the session's `seen` record in `state.json` while it runs,
+result is stored as `mode` in the session's `seen` record in `state.json` while it runs
+(re-checked on every pass while the process is alive, so sessions recorded by older rules
+are corrected),
 because the session file is deleted by the time the session's end is noticed. Records
 from older versions without `mode` are classified from their log's entrypoint; with no
 log either, they get no `ended` signal. Set `"autoStateSignalsFor": "all"` to get the
@@ -232,6 +242,44 @@ Keep the URL and secret files private (e.g. `chmod 600`); neither is part of thi
 ```json
 "notifyCommand": ["/path/to/claude-log-app/send_webhook.py"]
 ```
+
+#### Routing webhooks per bot
+
+`send_webhook.py` can also send each signal to the Grok Bot that started the job.
+A signal may carry `"bot"` (e.g. `"bot-a"`, `"bot-b"`):
+
+- `grokbot-signal --bot bot-b done "..."`, or set `GROKBOT_BOT=bot-b` in the environment the
+  Claude job is started with (the flag wins over the environment);
+- the app reads `GROKBOT_BOT` from `/proc/<pid>/environ` of each running session and
+  remembers it in the session's `seen` record, so automatic signals, including `ended`
+  after the process is gone, and the buttons carry it too.
+
+The routing lives in `~/.config/claude-log-app/config.json` (or in
+`~/.config/claude-log-app/webhooks.json`, which takes precedence if it exists). The URLs
+and secrets stay in your own config and secret files; nothing secret is in this repository:
+
+```json
+"webhooks": {
+  "bot-a": {"url": "https://example.invalid/bot-a-webhook", "secretFile": "~/.config/claude-log-app/webhook.secret"},
+  "bot-b": {"url": "https://example.invalid/bot-b-webhook", "secretFile": "~/.config/claude-log-app/webhook.secret"}
+},
+"webhookFolderRoutes": [
+  {"contains": "project-a", "bot": "bot-a"},
+  {"contains": "claude-log-app", "bot": "bot-a"},
+  {"contains": "project-b", "bot": "bot-b"}
+],
+"defaultWebhookBot": "bot-a"
+```
+
+1. If the signal has `bot`, that bot's webhook is used (case-insensitive).
+2. Otherwise the first `webhookFolderRoutes` entry whose `contains` is found in the
+   signal's `cwd` (case-insensitive) picks the bot.
+3. Otherwise `defaultWebhookBot`.
+
+If the chosen bot has no `url` (missing or empty), nothing is sent. With no `webhooks`
+section at all, the single webhook from `GROKBOT_WEBHOOK_URL` or
+`~/.config/claude-log-app/webhook.url` is used. `send_webhook.py --dry-run` reads a signal
+on stdin and prints which bot it would go to, without posting.
 
 ## config.json
 

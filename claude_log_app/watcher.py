@@ -300,7 +300,8 @@ class Watcher:
             return
         pend = self.state["pending"].setdefault(s.session_id, {
             "first": now, "events": [],
-            "info": {"name": s.name, "cwd": s.cwd, "pid": s.pid}})
+            "info": {"name": s.name, "cwd": s.cwd, "pid": s.pid,
+                     "bot": (self.state["seen"].get(s.session_id) or {}).get("bot", "")}})
         if any(e["key"] == key for e in pend["events"]):
             return
         pend["events"].append({"kind": kind, "key": key, "note": note, "time": iso(now)})
@@ -348,6 +349,9 @@ class Watcher:
             info = pend["info"]
             extra = {"events": [{k: e[k] for k in ("kind", "note", "time")} for e in events]} \
                 if len(events) > 1 else {}
+            bot = info.get("bot") or (self.state["seen"].get(sid) or {}).get("bot") or ""
+            if bot:
+                extra["bot"] = bot
             sig = signals.make_signal(kind, note, session=sid, name=info.get("name", ""),
                                       cwd=info.get("cwd", ""), pid=info.get("pid"),
                                       source="app", **extra)
@@ -423,12 +427,19 @@ class Watcher:
         for sid, s in self.running.items():
             rec = seen.get(sid)
             mode = (rec or {}).get("mode")
-            if mode != sessions.HEADLESS:       # headless never changes back
-                mode = sessions.classify(s)
+            fresh = sessions.classify(s)
+            if fresh or mode is None:           # re-check while alive (the rules can change)
+                mode = fresh
+            # Which Grok Bot started it (GROKBOT_BOT in the process environment),
+            # remembered so the "ended" signal can carry it after the process is gone.
+            bot = (rec or {}).get("bot", "")
+            env_bot = sessions.proc_bot(s.pid)
+            if env_bot:
+                bot = env_bot
             new = {"name": s.name, "cwd": s.cwd, "pid": s.pid,
                    "procStart": s.raw.get("procStart"), "startedAt": s.started_at,
                    "log": str(s.log_path) if s.log_path else "", "alive": True,
-                   "mode": mode}
+                   "mode": mode, "bot": bot}
             if rec is None or any(rec.get(k) != v for k, v in new.items()):
                 seen[sid] = {**(rec or {}), **new}
                 self.dirty = True

@@ -2,7 +2,7 @@
 """grokbot-signal: tell the Grok Bots (the user's assistants) that a Claude run needs attention.
 
 Usage:
-    grokbot-signal <kind> [note ...] [--session <id>] [--source claude|app|user]
+    grokbot-signal <kind> [note ...] [--session <id>] [--source claude|app|user] [--bot <name>]
     grokbot-signal --tail [N]          show the last N signals (default 10)
 
 kind: done, stuck, needs-answer, or any custom word (letters, digits, - _ .).
@@ -38,6 +38,9 @@ def main(argv=None) -> int:
     p.add_argument("--session", default=None, help="session id (default: detect the calling Claude session)")
     p.add_argument("--source", choices=signals.SOURCES, default=None,
                    help='default "claude" inside a Claude session, else "user"')
+    p.add_argument("--bot", default=None, metavar="NAME",
+                   help='which Grok Bot started this job, e.g. bot-a or bot-b '
+                        '(default: $GROKBOT_BOT); used to route the webhook')
     p.add_argument("--tail", nargs="?", const=10, type=int, metavar="N",
                    help="print the last N signals and exit")
     p.add_argument("--quiet", "-q", action="store_true", help="do not echo the written line")
@@ -69,10 +72,12 @@ def main(argv=None) -> int:
         except OSError:
             cwd = ""
     source = args.source or ("claude" if found else "user")
+    bot = (args.bot if args.bot is not None else os.environ.get("GROKBOT_BOT", "")).strip().lower()
+    extra = {"bot": bot} if bot else {}
 
     try:
         sig = signals.make_signal(args.kind, " ".join(args.note), session=sid, name=name,
-                                  cwd=cwd, pid=pid, source=source)
+                                  cwd=cwd, pid=pid, source=source, **extra)
     except ValueError as e:
         print(f"grokbot-signal: {e}", file=sys.stderr)
         return 2
