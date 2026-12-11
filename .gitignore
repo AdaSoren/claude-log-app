@@ -1,0 +1,7 @@
+job/
+__pycache__/
+*.pyc
+*.png
+/screenshots/
+/tmp/
+signals.jsonl

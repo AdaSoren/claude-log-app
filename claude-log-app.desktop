@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Claude Log Viewer
+Comment=Watch Claude Code sessions and signal the Grok Bots when one needs attention
+Exec=/path/to/claude-log-app/claude-log-app
+Icon=/path/to/claude-log-app/icon.svg
+Path=/path/to/claude-log-app
+Terminal=false
+Categories=Development;
+StartupWMClass=claude-log-app

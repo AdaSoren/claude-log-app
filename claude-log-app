@@ -1,0 +1,6 @@
+#!/bin/sh
+# Start the Claude log viewer. Extra arguments are passed on (try --help).
+# Works from any directory and through a symlink.
+here=$(dirname "$(readlink -f "$0")")
+cd "$here" || exit 1
+exec /usr/bin/env python3 -m claude_log_app.main "$@"

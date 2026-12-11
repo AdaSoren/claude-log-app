@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Claude log viewer icon: a log page with a signal dot. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <rect x="6" y="4" width="44" height="56" rx="6" fill="#f5efe6" stroke="#8d4e00" stroke-width="3"/>
+  <rect x="13" y="15" width="30" height="4" rx="2" fill="#8d4e00"/>
+  <rect x="13" y="25" width="24" height="4" rx="2" fill="#b07a3c"/>
+  <rect x="13" y="35" width="28" height="4" rx="2" fill="#b07a3c"/>
+  <rect x="13" y="45" width="18" height="4" rx="2" fill="#b07a3c"/>
+  <circle cx="48" cy="48" r="12" fill="#d84315" stroke="#ffffff" stroke-width="3"/>
+  <path d="M48 41 v8 M48 53 v1" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round"/>
+</svg>
