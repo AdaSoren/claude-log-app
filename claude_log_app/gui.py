@@ -25,7 +25,7 @@ try:  # The tray icon is optional; the window works without it.
 except (ValueError, ImportError):
     AppIndicator = None
 
-from . import config, logformat, paths, sessions, signals  # noqa: E402
+from . import config, logformat, paths, procusage, sessions, signals  # noqa: E402
 from .watcher import Watcher, fmt_age  # noqa: E402
 
 APP_TITLE = "Claude Log Viewer"
@@ -327,7 +327,7 @@ class SettingsView(Gtk.Box):
 
 class MainWindow(Gtk.Window):
     # Session list columns (C_STATE is kept for the tooltip/sorting helpers)
-    C_SID, C_NAME, C_FOLDER, C_STATUS, C_STATE, C_LAST, C_SORT, C_TIP, C_FG = range(9)
+    C_SID, C_NAME, C_FOLDER, C_STATUS, C_STATE, C_LAST, C_SORT, C_TIP, C_FG, C_BOT, C_CPU, C_MEM = range(12)
 
     def __init__(self, app_quit, watch=True):
         super().__init__(title=APP_TITLE)
@@ -354,16 +354,31 @@ class MainWindow(Gtk.Window):
         # --- Logs tab
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         paned.set_position(520)
-        # sid, name, folder, status, state, last, sortkey, tooltip, foreground
-        self.store = Gtk.ListStore(str, str, str, str, str, str, float, str, str)
+        # sid, name, folder, status, state, last, sortkey, tooltip, foreground, bot, cpu, mem
+        self.store = Gtk.ListStore(str, str, str, str, str, str, float, str, str, str, str, str)
+        self.usage = procusage.UsageSampler()
+        self._sig_bots = ({}, 0, None)   # session -> bot from signals.jsonl, read offset, inode
         self.store.set_sort_column_id(self.C_SORT, Gtk.SortType.DESCENDING)
         self.tree = Gtk.TreeView(model=self.store)
         self.tree.set_tooltip_column(self.C_TIP)
-        for title, col_i in (("Session", self.C_NAME), ("State", self.C_STATUS),
+        for title, col_i in (("Session", self.C_NAME), ("Bot", self.C_BOT), ("State", self.C_STATUS),
+                             ("CPU", self.C_CPU), ("Mem", self.C_MEM),
                              ("Last activity", self.C_LAST), ("Folder", self.C_FOLDER)):
             r = Gtk.CellRendererText()
             col = Gtk.TreeViewColumn(title, r, text=col_i, foreground=self.C_FG)
             col.set_resizable(True)
+            if col_i in (self.C_CPU, self.C_MEM):
+                r.set_property("xalign", 1.0)
+                col.set_alignment(1.0)
+                w = Gtk.Label(label=title)
+                w.show()
+                col.set_widget(w)
+                w.set_tooltip_text(
+                    "CPU used by this session and all its child processes (dotnet, tests, "
+                    "compilers...), since the previous refresh.\n"
+                    "Like top: 100% = one fully busy core, 600% = about six cores."
+                    if col_i == self.C_CPU else
+                    "Memory (resident, RSS) used by this session and all its child processes.")
             if col_i == self.C_NAME:
                 r.set_property("weight", Pango.Weight.BOLD)
                 r.set_property("ellipsize", Pango.EllipsizeMode.END)
@@ -496,6 +511,10 @@ class MainWindow(Gtk.Window):
         return "?"
 
     def _update_store(self, now):
+        try:
+            usage = self.usage.sample([s.pid for s in self.sessions.values() if s.running and s.pid])
+        except Exception:
+            usage = {}
         rows = {}
         it = self.store.get_iter_first()
         while it is not None:
@@ -506,10 +525,18 @@ class MainWindow(Gtk.Window):
             last_txt = f"{fmt_clock(last)}  ({fmt_age(now - last)} ago)" if last else "?"
             tip = (f"{s.display_name}\n{s.cwd}\nsession {sid}\npid {s.pid or '?'}\n"
                    f"log {s.log_path or '(not found)'}")
+            cpu_txt = mem_txt = ""
+            u = usage.get(s.pid) if s.running and s.pid else None
+            if u is not None:
+                cpu_txt = procusage.format_cpu(u[0])
+                mem_txt = procusage.format_mem(u[1])
+                tip += (f"\ncpu {cpu_txt} · mem {mem_txt} "
+                        f"({u[2]} process{'es' if u[2] != 1 else ''}, incl. children)")
             values = [sid, s.display_name, s.folder, self._status_text(s),
                       "running" if s.running else "ended", last_txt,
                       (1e11 if s.running else 0) + (last or 0), tip,
-                      "#000000" if s.running else "#888888"]
+                      "#000000" if s.running else "#888888",
+                      self._bot_name(s), cpu_txt, mem_txt]
             if sid in rows:
                 old = list(self.store[rows[sid]])
                 if old != values:
@@ -553,6 +580,41 @@ class MainWindow(Gtk.Window):
         self.logview.show_session(s)
 
     # -- manual signals ------------------------------------------------------
+    def _signal_bots(self) -> dict:
+        """{session_id: bot} from the bot field of signals.jsonl (last one wins).
+
+        Read incrementally, so a refresh only parses newly appended lines."""
+        cache, offset, ino = self._sig_bots
+        path = paths.signals_file()
+        try:
+            st = os.stat(path)
+        except OSError:
+            return cache
+        if ino != st.st_ino or st.st_size < offset:
+            cache, offset = {}, 0
+        if st.st_size > offset:
+            new, offset = signals.read_signals(path, offset)
+            cache = dict(cache)
+            for sig in new:
+                if sig.get("session") and sig.get("bot"):
+                    cache[sig["session"]] = str(sig["bot"]).strip().lower()
+        self._sig_bots = (cache, offset, st.st_ino)
+        return cache
+
+    def _bot_name(self, s) -> str:
+        """The Grok Bot that started the session, "" if unknown.
+
+        Running: GROKBOT_BOT from the live process environment first. Then the
+        bot the watcher remembered while it ran, then the bot recorded on the
+        session's signals in signals.jsonl (for sessions that ended before the
+        watcher saw them, or when this window is not the watcher)."""
+        bot = sessions.proc_bot(s.pid) if s.running else ""
+        if not bot:
+            bot = (self.watcher.state["seen"].get(s.session_id) or {}).get("bot", "") or ""
+        if not bot:
+            bot = self._signal_bots().get(s.session_id, "")
+        return bot
+
     def _bot_extra(self, s) -> dict:
         """{"bot": name} for the selected session if known: GROKBOT_BOT from the
         running process, else what the watcher remembered while it ran."""
