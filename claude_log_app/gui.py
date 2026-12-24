@@ -33,12 +33,25 @@ APP_TITLE = "Claude Log Viewer"
 GLib.set_prgname("claude-log-app")
 GLib.set_application_name(APP_TITLE)
 ICON_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "icon.svg")
-INITIAL_LOG_BYTES = 512 * 1024     # how much of an existing log to show when selected
-MAX_BUFFER_LINES = 12000           # older lines are dropped from the view above this
+INITIAL_LOG_BYTES = 512 * 1024     # raw-JSON tail cap
+FULL_DETAIL_BYTES = 256 * 1024     # full detail for the newest half; older part shows Claude lines only
+MAX_BUFFER_LINES = 12000           # older non-Claude lines are stripped above this
 TRIM_LINES = 3000
 
 # Manual buttons: (label, signal kind)
 MANUAL_BUTTONS = [("Check this run", "check-run"), ("Come look", "come-look")]
+
+# State column colour while a running session is blocked (see procusage.wait_states)
+WAIT_COLOURS = {
+    procusage.WAIT_LOCK: "#8d6e00",     # queued on the build lock
+    procusage.WAIT_RAM: "#6a1b9a",      # dotnet-gated paused for low RAM
+    procusage.WAIT_POPUP: "#e65100",    # approval popup (grokbot-gui-ask) open
+}
+WAIT_TOOLTIPS = {
+    procusage.WAIT_LOCK: "waiting for the dotnet build lock (another build is running)",
+    procusage.WAIT_RAM: "dotnet-gated is paused because free RAM is low",
+    procusage.WAIT_POPUP: "waiting for an answer in the grokbot-gui-ask popup",
+}
 
 KIND_COLOURS = {
     "done": "#2e7d32", "stuck": "#c62828", "needs-answer": "#e65100",
@@ -91,6 +104,7 @@ class LogView(Gtk.Box):
         t("user", foreground="#1b5e20", weight=Pango.Weight.BOLD)
         t("claude_label", foreground="#0d47a1", weight=Pango.Weight.BOLD)
         t("claude")
+        t("claude_line")
         t("command", foreground="#8d4e00", family="monospace")
         t("result", foreground="#555555", family="monospace", left_margin=40)
         t("error", foreground="#c62828", family="monospace", left_margin=40)
@@ -126,12 +140,45 @@ class LogView(Gtk.Box):
             size = os.path.getsize(self.path)
         except OSError:
             size = 0
-        self.offset = max(0, size - INITIAL_LOG_BYTES)
-        if self.offset:
-            self._insert_note(f"… the first {self.offset / 1e6:.1f} MB of this log are not shown "
-                              f"(open {self.path} to read them) …")
+        if self.raw:
+            self.offset = max(0, size - INITIAL_LOG_BYTES)
+            if self.offset:
+                self._insert_note(f"… the first {self.offset / 1e6:.1f} MB of raw JSON are not shown "
+                                  f"(open {self.path} to read them) …")
+                self._skip_partial_first_line()
+            self.poll(force_scroll=True)
+            return
+
+        detail_start = max(0, size - FULL_DETAIL_BYTES)
+        if detail_start > 0:
+            self._load_claude_only_prefix(detail_start)
+            self._insert_note("── full log from here (earlier entries trimmed to Claude lines only) ──")
+            self.offset = detail_start
             self._skip_partial_first_line()
+        else:
+            self.offset = 0
         self.poll(force_scroll=True)
+
+    def _load_claude_only_prefix(self, end_offset: int):
+        """Scan bytes 0..end_offset and insert only Claude's own text lines."""
+        pos = 0
+        partial = b""
+        try:
+            with open(self.path, "rb") as f:
+                while pos < end_offset:
+                    chunk = f.read(min(1024 * 1024, end_offset - pos))
+                    if not chunk:
+                        break
+                    pos += len(chunk)
+                    data = partial + chunk
+                    lines = data.split(b"\n")
+                    partial = lines.pop()
+                    for line in lines:
+                        for it in logformat.render_line(line, raw=False):
+                            if it.tag == "claude":
+                                self._insert_item(it)
+        except OSError:
+            return
 
     def _skip_partial_first_line(self):
         try:
@@ -191,10 +238,14 @@ class LogView(Gtk.Box):
 
     def _insert_item(self, it: logformat.Item):
         end = self.buf.get_end_iter
-        self.buf.insert_with_tags_by_name(end(), fmt_clock(it.ts) + "  ", "time")
         if it.tag == "claude":
-            self.buf.insert_with_tags_by_name(end(), "Claude: ", "claude_label")
-            self.buf.insert_with_tags_by_name(end(), it.text + "\n", "claude")
+            self.buf.insert_with_tags_by_name(end(), fmt_clock(it.ts) + "  ", "time", "claude_line")
+            self.buf.insert_with_tags_by_name(end(), "Claude: ", "claude_label", "claude_line")
+            self.buf.insert_with_tags_by_name(end(), it.text + "\n", "claude", "claude_line")
+            return
+        self.buf.insert_with_tags_by_name(end(), fmt_clock(it.ts) + "  ", "time")
+        if False:
+            pass
         elif it.tag == "user":
             self.buf.insert_with_tags_by_name(end(), "Prompt: ", "user")
             self.buf.insert(end(), it.text + "\n")
@@ -207,10 +258,31 @@ class LogView(Gtk.Box):
 
     def _trim(self):
         n = self.buf.get_line_count()
-        if n > MAX_BUFFER_LINES:
+        if n <= MAX_BUFFER_LINES:
+            return
+        if self.raw:
             start = self.buf.get_start_iter()
             cut = self.buf.get_iter_at_line(TRIM_LINES)
             self.buf.delete(start, cut)
+            return
+        # Strip non-Claude lines from the older half while keeping Claude's own lines.
+        claude_tag = self.buf.get_tag_table().lookup("claude_line")
+        scan_until = max(TRIM_LINES, n - MAX_BUFFER_LINES // 2)
+        ranges = []
+        run_start = None
+        for line_no in range(min(scan_until, n - 1)):
+            it = self.buf.get_iter_at_line(line_no)
+            is_claude = claude_tag is not None and it.has_tag(claude_tag)
+            if not is_claude:
+                if run_start is None:
+                    run_start = line_no
+            elif run_start is not None:
+                ranges.append((run_start, line_no))
+                run_start = None
+        if run_start is not None:
+            ranges.append((run_start, min(scan_until, n - 1)))
+        for a, b in reversed(ranges):
+            self.buf.delete(self.buf.get_iter_at_line(a), self.buf.get_iter_at_line(b))
 
 
 class SignalsView(Gtk.Box):
@@ -268,12 +340,51 @@ class SignalsView(Gtk.Box):
         return new
 
 
+GATE_FIELDS = (
+    # (config key, label, tooltip)
+    ("dotnetGatedMinFreeRamMb", "Minimum free RAM (MB)",
+     "dotnet-gated waits before a build/test while available RAM is below this.\n0 = never wait for RAM."),
+    ("dotnetGatedMaxRamWaitSeconds", "Max RAM wait (seconds)",
+     "Longest dotnet-gated waits for free RAM before going ahead anyway.\n0 = do not wait."),
+    ("dotnetGatedBuildCores", "Build cores (-m)",
+     "Parallel build cores (-m:N) for heavy dotnet commands that do not pass -m themselves. 1-16."),
+)
+
+
 class SettingsView(Gtk.Box):
     """The Settings tab: edit config.json in place."""
 
     def __init__(self, on_saved):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.on_saved = on_saved
+        self._loading_gate = False
+
+        # --- build gate (dotnet-gated) controls
+        gate = Gtk.Frame(label="Build gate (dotnet-gated)")
+        grid = Gtk.Grid(column_spacing=8, row_spacing=4, margin=6)
+        gate.add(grid)
+        self.gate_spins = {}
+        for row_i, (key, label, tip) in enumerate(GATE_FIELDS):
+            default, minimum, maximum = config.INT_LIMITS[key]
+            lab = Gtk.Label(label=label, xalign=0)
+            spin = Gtk.SpinButton.new_with_range(minimum, maximum, 1)
+            spin.set_numeric(True)
+            spin.set_tooltip_text(tip)
+            lab.set_tooltip_text(tip)
+            spin.connect("value-changed", self._gate_spin_changed)
+            grid.attach(lab, 0, row_i, 1, 1)
+            grid.attach(spin, 1, row_i, 1, 1)
+            self.gate_spins[key] = spin
+        self.gate_note = Gtk.Label(xalign=0)
+        grid.attach(self.gate_note, 2, 0, 1, len(GATE_FIELDS))
+        note = Gtk.Label(xalign=0)
+        note.set_markup("<small>Saved immediately. dotnet-gated re-reads the RAM limits every 5 s "
+                        "while it waits, and uses the build cores for the next build/test. "
+                        "Environment variables DOTNET_GATED_MIN_MB / DOTNET_GATED_MAX_WAIT_S / "
+                        "DOTNET_GATED_CORES override these.</small>")
+        note.set_line_wrap(True)
+        grid.attach(note, 0, len(GATE_FIELDS), 3, 1)
+        self.pack_start(gate, False, False, 0)
         lab = Gtk.Label(xalign=0)
         lab.set_line_wrap(True)
         lab.set_markup(
@@ -305,6 +416,35 @@ class SettingsView(Gtk.Box):
         err = cfg.pop("_error", None)
         self.text.get_buffer().set_text(json.dumps(cfg, indent=2))
         self.msg.set_text(f"Error in file (defaults shown): {err}" if err else "")
+        self.sync_gate(cfg)
+
+    def sync_gate(self, cfg=None):
+        """Show the build-gate values from the config (without re-saving them)."""
+        cfg = cfg if cfg is not None else config.load_config()
+        vals = config.gate_values(cfg)
+        self._loading_gate = True
+        try:
+            for (key, _, _), v in zip(GATE_FIELDS, vals):
+                if int(self.gate_spins[key].get_value()) != v:
+                    self.gate_spins[key].set_value(v)
+        finally:
+            self._loading_gate = False
+        preset = config.gate_preset(cfg)
+        self.gate_note.set_text({"background": "preset: Background", "away": "preset: Away"}
+                                .get(preset, "preset: Custom"))
+
+    def _gate_spin_changed(self, spin):
+        if self._loading_gate:
+            return
+        values = {key: int(sp.get_value()) for key, sp in self.gate_spins.items()}
+        try:
+            config.update_gate_settings(**values)
+        except (OSError, ValueError) as e:
+            self.msg.set_markup(f"<span foreground='#c62828'>Not saved: "
+                                f"{GLib.markup_escape_text(str(e))}</span>")
+            self.sync_gate()
+            return
+        self.on_saved()
 
     def _save(self, *_):
         b = self.text.get_buffer()
@@ -323,11 +463,14 @@ class SettingsView(Gtk.Box):
         config.save_config(cfg)
         self.msg.set_text(f"Saved {time.strftime('%H:%M:%S')}")
         self.on_saved()
+        self.load()
+        self.on_saved()
 
 
 class MainWindow(Gtk.Window):
     # Session list columns (C_STATE is kept for the tooltip/sorting helpers)
-    C_SID, C_NAME, C_FOLDER, C_STATUS, C_STATE, C_LAST, C_SORT, C_TIP, C_FG, C_BOT, C_CPU, C_MEM = range(12)
+    C_SID, C_NAME, C_FOLDER, C_STATUS, C_STATE, C_LAST, C_SORT, C_TIP, C_FG, C_BOT, C_CPU, C_MEM, \
+        C_STATUS_FG, C_KIDS = range(14)
 
     def __init__(self, app_quit, watch=True):
         super().__init__(title=APP_TITLE)
@@ -354,31 +497,41 @@ class MainWindow(Gtk.Window):
         # --- Logs tab
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         paned.set_position(520)
-        # sid, name, folder, status, state, last, sortkey, tooltip, foreground, bot, cpu, mem
-        self.store = Gtk.ListStore(str, str, str, str, str, str, float, str, str, str, str, str)
+        # sid, name, folder, status, state, last, sortkey, tooltip, foreground, bot, cpu, mem,
+        # state-column foreground, children
+        self.store = Gtk.ListStore(str, str, str, str, str, str, float, str, str, str, str, str, str,
+                                   str)
         self.usage = procusage.UsageSampler()
         self._sig_bots = ({}, 0, None)   # session -> bot from signals.jsonl, read offset, inode
         self.store.set_sort_column_id(self.C_SORT, Gtk.SortType.DESCENDING)
         self.tree = Gtk.TreeView(model=self.store)
         self.tree.set_tooltip_column(self.C_TIP)
         for title, col_i in (("Session", self.C_NAME), ("Bot", self.C_BOT), ("State", self.C_STATUS),
-                             ("CPU", self.C_CPU), ("Mem", self.C_MEM),
+                             ("CPU", self.C_CPU), ("Mem", self.C_MEM), ("Children", self.C_KIDS),
                              ("Last activity", self.C_LAST), ("Folder", self.C_FOLDER)):
             r = Gtk.CellRendererText()
-            col = Gtk.TreeViewColumn(title, r, text=col_i, foreground=self.C_FG)
+            col = Gtk.TreeViewColumn(title, r, text=col_i,
+                                     foreground=self.C_STATUS_FG if col_i == self.C_STATUS else self.C_FG)
             col.set_resizable(True)
-            if col_i in (self.C_CPU, self.C_MEM):
+            if col_i == self.C_STATUS:
+                col.set_min_width(110)      # room for "waiting (popup)"
+            if col_i in (self.C_CPU, self.C_MEM, self.C_KIDS):
                 r.set_property("xalign", 1.0)
                 col.set_alignment(1.0)
                 w = Gtk.Label(label=title)
                 w.show()
                 col.set_widget(w)
-                w.set_tooltip_text(
-                    "CPU used by this session and all its child processes (dotnet, tests, "
-                    "compilers...), since the previous refresh.\n"
-                    "Like top: 100% = one fully busy core, 600% = about six cores."
-                    if col_i == self.C_CPU else
-                    "Memory (resident, RSS) used by this session and all its child processes.")
+                w.set_tooltip_text({
+                    self.C_CPU:
+                        "CPU used by this session and all its child processes (dotnet, tests, "
+                        "compilers...), since the previous refresh.\n"
+                        "Like top: 100% = one fully busy core, 600% = about six cores.",
+                    self.C_MEM:
+                        "Memory (resident, RSS) used by this session and all its child processes.",
+                    self.C_KIDS:
+                        "Number of child processes running under this session (shells, dotnet, "
+                        "tests, compilers...), not counting the session process itself.",
+                }[col_i])
             if col_i == self.C_NAME:
                 r.set_property("weight", Pango.Weight.BOLD)
                 r.set_property("ellipsize", Pango.EllipsizeMode.END)
@@ -397,7 +550,8 @@ class MainWindow(Gtk.Window):
         self.sigview = SignalsView()
         nb.append_page(self.sigview, Gtk.Label(label="Signals"))
         # --- Settings tab
-        nb.append_page(SettingsView(self._config_saved), Gtk.Label(label="Settings"))
+        self.settings_view = SettingsView(self._config_saved)
+        nb.append_page(self.settings_view, Gtk.Label(label="Settings"))
 
         # --- Manual signal bar (backup for the user)
         bar = Gtk.Box(spacing=6)
@@ -410,6 +564,28 @@ class MainWindow(Gtk.Window):
             b.set_tooltip_text(f'Write a "{kind}" signal (source "user") for the selected session')
             b.connect("clicked", self._manual_signal, kind)
             bar.pack_start(b, False, False, 0)
+        # Build-gate preset: Background / Away / Custom (Custom is shown, not clicked)
+        bar.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 4)
+        bar.pack_start(Gtk.Label(label="Builds:"), False, False, 0)
+        self.preset_buttons = {}
+        group = None
+        for name, label in (("background", "Background"), ("away", "Away"), ("custom", "Custom")):
+            rb = Gtk.RadioButton.new_with_label_from_widget(group, label)
+            rb.set_mode(False)                  # toggle-button look
+            group = group or rb
+            if name == "custom":
+                bg, aw = config.GATE_PRESETS["background"], config.GATE_PRESETS["away"]
+                rb.set_tooltip_text("Shown when the build-gate values match neither preset. "
+                                    "Change them in the Settings tab.")
+            else:
+                mb, secs, cores = config.GATE_PRESETS[name]
+                rb.set_tooltip_text(f"dotnet-gated: wait while free RAM < {mb} MB, "
+                                    f"at most {secs} s; build with -m:{cores}")
+            rb.connect("toggled", self._preset_toggled, name)
+            bar.pack_start(rb, False, False, 0)
+            self.preset_buttons[name] = rb
+        self._preset_syncing = False
+        self._sync_preset_buttons()
         outer.pack_start(bar, False, False, 0)
 
         self.status = Gtk.Label(xalign=0)
@@ -499,10 +675,15 @@ class MainWindow(Gtk.Window):
             parts.append("⚠ " + errs[-1])
         self.status.set_text("  ·  ".join(parts))
 
-    def _status_text(self, s) -> str:
-        """busy / idle (from the session json), "... (log)" when guessed from the log."""
+    def _status_text(self, s, waits=None) -> str:
+        """busy / idle (from the session json), "... (log)" when guessed from the log.
+        A running session blocked on the build lock, low RAM or a popup shows
+        "waiting (lock)" / "waiting (RAM)" / "waiting (popup)" instead."""
         if not s.running:
             return "ended"
+        wait = (waits or {}).get(s.pid) if s.pid else None
+        if wait:
+            return wait
         if s.status:
             return s.status
         tr = self.watcher.trackers.get(s.session_id)
@@ -515,6 +696,10 @@ class MainWindow(Gtk.Window):
             usage = self.usage.sample([s.pid for s in self.sessions.values() if s.running and s.pid])
         except Exception:
             usage = {}
+        try:
+            waits = procusage.wait_states([s.pid for s in self.sessions.values() if s.running and s.pid])
+        except Exception:
+            waits = {}
         rows = {}
         it = self.store.get_iter_first()
         while it is not None:
@@ -525,18 +710,25 @@ class MainWindow(Gtk.Window):
             last_txt = f"{fmt_clock(last)}  ({fmt_age(now - last)} ago)" if last else "?"
             tip = (f"{s.display_name}\n{s.cwd}\nsession {sid}\npid {s.pid or '?'}\n"
                    f"log {s.log_path or '(not found)'}")
-            cpu_txt = mem_txt = ""
+            cpu_txt = mem_txt = kids_txt = ""
             u = usage.get(s.pid) if s.running and s.pid else None
             if u is not None:
                 cpu_txt = procusage.format_cpu(u[0])
                 mem_txt = procusage.format_mem(u[1])
-                tip += (f"\ncpu {cpu_txt} · mem {mem_txt} "
-                        f"({u[2]} process{'es' if u[2] != 1 else ''}, incl. children)")
-            values = [sid, s.display_name, s.folder, self._status_text(s),
+                kids = max(0, u[2] - 1)       # descendants, without the session itself
+                kids_txt = str(kids)
+                tip += (f"\ncpu {cpu_txt} · mem {mem_txt} · "
+                        f"{kids} child process{'es' if kids != 1 else ''}")
+            status_txt = self._status_text(s, waits)
+            fg = "#000000" if s.running else "#888888"
+            status_fg = WAIT_COLOURS.get(status_txt, fg)
+            if status_txt in WAIT_TOOLTIPS:
+                tip += f"\n{status_txt}: {WAIT_TOOLTIPS[status_txt]}"
+            values = [sid, s.display_name, s.folder, status_txt,
                       "running" if s.running else "ended", last_txt,
                       (1e11 if s.running else 0) + (last or 0), tip,
-                      "#000000" if s.running else "#888888",
-                      self._bot_name(s), cpu_txt, mem_txt]
+                      fg,
+                      self._bot_name(s), cpu_txt, mem_txt, status_fg, kids_txt]
             if sid in rows:
                 old = list(self.store[rows[sid]])
                 if old != values:
@@ -647,6 +839,43 @@ class MainWindow(Gtk.Window):
     def _config_saved(self):
         self.cfg = config.load_config()
         self.watcher.set_config(self.cfg)
+        self._sync_preset_buttons()
+        if hasattr(self, "settings_view"):
+            self.settings_view.load()
+
+    def _sync_preset_buttons(self):
+        preset = config.gate_preset(config.load_config())
+        self._preset_syncing = True
+        try:
+            btn = self.preset_buttons[preset]
+            if not btn.get_active():
+                btn.set_active(True)
+            # Custom can only be reached by editing values, never by clicking it.
+            self.preset_buttons["custom"].set_sensitive(preset == "custom")
+        finally:
+            self._preset_syncing = False
+
+    def _preset_toggled(self, btn, name):
+        if self._preset_syncing or not btn.get_active():
+            return
+        if name == "custom":
+            self._sync_preset_buttons()
+            return
+        vals = dict(zip(config.GATE_KEYS, config.GATE_PRESETS[name]))
+        try:
+            config.update_gate_settings(**vals)
+        except (OSError, ValueError) as e:
+            self.status.set_text(f"could not save build preset: {e}")
+            self._sync_preset_buttons()
+            return
+        self.cfg = config.load_config()
+        self.watcher.set_config(self.cfg)
+        self._sync_preset_buttons()
+        if hasattr(self, "settings_view"):
+            self.settings_view.load()
+        mb, secs, cores = config.GATE_PRESETS[name]
+        self.status.set_text(f"Build preset {btn.get_label()}: free RAM >= {mb} MB, "
+                             f"max RAM wait {secs} s, -m:{cores}  (saved {time.strftime('%H:%M:%S')})")
 
 
 class App:

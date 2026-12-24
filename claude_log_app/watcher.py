@@ -18,6 +18,10 @@ Every tick (default every 3 s) the watcher:
    itself sent a signal (done / needs-answer / stuck ...) since it went idle.
 4. STALLED: a running session that is not idle and whose log size has not
    changed for stallSeconds (default 900 s). Once per log size.
+   A busy session whose process tree is in a wait state (waiting on the
+   build lock, paused for low RAM by dotnet-gated, or waiting on a
+   grokbot-gui-ask popup; see procusage.wait_states) is not stalled: no
+   stalled signal while it waits, and the stall clock restarts afterwards.
 5. PATTERN: new log lines are rendered (see logformat) and tested against the
    watched patterns in the config. The scan starts at the end of the log the
    first time a session is seen (history is never signalled) and the byte
@@ -52,7 +56,7 @@ import time
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from . import logformat, paths, sessions, signals
+from . import logformat, paths, procusage, sessions, signals
 
 # Which event kind names a combined signal (first match in this order wins).
 KIND_PRIORITY = ["ended", "pattern", "stalled", "idle"]
@@ -169,6 +173,7 @@ class Watcher:
         self.lock_fd = None
         self._patterns = None
         self._status_seen = {}     # sid -> ((status, sid), first seen) for files without times
+        self.wait_states = {}      # pid -> wait state, refreshed every tick
         self._read_existing_signals()
 
     # ------------------------------------------------------------ locking
@@ -417,6 +422,13 @@ class Watcher:
         now = now if now is not None else self.clock()
         self._read_new_signals()
         self.running = sessions.running_sessions()
+        try:
+            # pid -> "waiting (lock)" / "waiting (RAM)" / "waiting (popup)" / None
+            self.wait_states = procusage.wait_states(
+                [s.pid for s in self.running.values() if s.pid])
+        except Exception as e:                  # never let /proc trouble stop signals
+            self.wait_states = {}
+            self.errors.append(f"wait state check: {e}")
         seen = self.state["seen"]
         idle_after = float(self.cfg.get("idleSeconds", 120))
         stall_after = float(self.cfg.get("stallSeconds", 900))
@@ -478,6 +490,11 @@ class Watcher:
                     self._add_event(s, "idle", f"{sid}:idle:{int(since)}",
                                     f"waiting for input or permission for {fmt_age(now - since)} ({what})",
                                     now)
+            elif tr and self.wait_states.get(s.pid):
+                # Legitimately waiting: queued on the build lock, paused for
+                # low RAM, or waiting on an approval popup. Not stalled; the
+                # stall clock starts again once the wait is over.
+                tr.size_changed_at = max(tr.size_changed_at, now)
             elif tr and now - tr.size_changed_at >= stall_after:
                 last = f"; last: {tr.last_text}" if tr.last_text else ""
                 self._add_event(s, "stalled", f"{sid}:stalled:{tr.size}",

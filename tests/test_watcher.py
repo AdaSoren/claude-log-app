@@ -522,3 +522,49 @@ class TestLogFormat(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class TestStallWhileWaiting(Base):
+    """A busy session blocked on the build lock / low RAM / popup is not stalled."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake_waits = {}
+        orig = watcher.procusage.wait_states
+        watcher.procusage.wait_states = lambda pids, *a, **k: {
+            p: self.fake_waits.get(p) for p in pids}
+        self.addCleanup(setattr, watcher.procusage, "wait_states", orig)
+
+    def busy_quiet_session(self, sid):
+        f = self.fake(sid)
+        f.append({"type": "assistant", "timestamp": ts_iso(time.time()),
+                  "message": {"stop_reason": "tool_use", "content": [
+                      {"type": "tool_use", "name": "Bash", "input": {"command": "dotnet-gated build"}}]}})
+        return f
+
+    def test_no_stalled_while_waiting_then_clock_restarts(self):
+        for i, wait in enumerate(("waiting (lock)", "waiting (RAM)", "waiting (popup)")):
+            f = self.busy_quiet_session(f"aaaa000{i}-wait")
+            t0 = time.time()
+            os.utime(f.log, (t0 - 1000, t0 - 1000))
+            self.fake_waits[f.pid] = wait
+            w = watcher.Watcher(self.cfg())
+            w.tick(t0)
+            self.assertEqual(w.tick(t0 + 61), [], wait)
+            self.assertEqual(w.tick(t0 + 3000), [], wait)
+            # wait over: the stall clock starts again from the end of the wait
+            self.fake_waits[f.pid] = None
+            self.assertEqual(w.tick(t0 + 3100), [], wait)
+            w.tick(t0 + 3000 + 901)            # stalled is queued, then held combineSeconds
+            sent = w.tick(t0 + 3000 + 901 + 61)
+            self.assertEqual([s["kind"] for s in sent], ["stalled"], wait)
+            # (not ended here: the next loop round would see the "ended" signal)
+
+    def test_stalled_still_fires_without_wait_state(self):
+        f = self.busy_quiet_session("bbbb0000-wait")
+        t0 = time.time()
+        os.utime(f.log, (t0 - 1000, t0 - 1000))
+        w = watcher.Watcher(self.cfg())
+        w.tick(t0)
+        self.assertEqual([s["kind"] for s in w.tick(t0 + 61)], ["stalled"])

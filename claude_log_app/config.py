@@ -76,7 +76,95 @@ DEFAULT_CONFIG = {
     # signal with the signal JSON on stdin. null = off.
     "notifyCommand": None,
     "watchPatterns": DEFAULT_PATTERNS,
+    # Build gate (~/.local/bin/dotnet-gated) low-RAM rule. Before a heavy dotnet
+    # command (build/test/...) it waits while available RAM is below this many
+    # MB, for at most this many seconds. 0 MB = never wait for RAM; 0 s = no
+    # wait. dotnet-gated reads these from this file (unless DOTNET_GATED_MIN_MB /
+    # DOTNET_GATED_MAX_WAIT_S are set in its environment) and re-reads them every
+    # 5 s while it waits, so a change here unblocks a waiting build quickly.
+    "dotnetGatedMinFreeRamMb": 2500,
+    "dotnetGatedMaxRamWaitSeconds": 180,
+    # Build cores: -m:<N> passed to heavy dotnet commands unless the command
+    # itself gives -m / -maxCpuCount. 1..16 (this laptop: 10 cores, 16 threads).
+    "dotnetGatedBuildCores": 2,
 }
+
+# Build-gate presets (the Background / Away toggle in the main window):
+#   name -> (min free RAM MB, max RAM wait s, build cores)
+GATE_KEYS = ("dotnetGatedMinFreeRamMb", "dotnetGatedMaxRamWaitSeconds", "dotnetGatedBuildCores")
+GATE_PRESETS = {
+    "background": (4000, 180, 2),
+    "away": (1500, 60, 6),
+}
+
+# Integer settings clamped when loaded: key -> (default, min, max)
+INT_LIMITS = {
+    "dotnetGatedMinFreeRamMb": (2500, 0, 1_000_000),
+    "dotnetGatedMaxRamWaitSeconds": (180, 0, 86_400),
+    "dotnetGatedBuildCores": (2, 1, 16),
+}
+
+
+def clean_int(value, default: int, minimum: int, maximum: int) -> int:
+    """int(value) clamped to minimum..maximum; the default for junk (or booleans)."""
+    if isinstance(value, bool):
+        return default
+    try:
+        if isinstance(value, float) and value != value:      # NaN
+            return default
+        n = int(float(value)) if isinstance(value, str) else int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(minimum, min(maximum, n))
+
+
+def normalise(cfg: dict) -> dict:
+    for key, (default, minimum, maximum) in INT_LIMITS.items():
+        if key in cfg:
+            cfg[key] = clean_int(cfg[key], default, minimum, maximum)
+    return cfg
+
+
+def gate_values(cfg: dict) -> tuple:
+    """(min free RAM MB, max RAM wait s, build cores), defaults filled in."""
+    vals = []
+    for key in GATE_KEYS:
+        default, minimum, maximum = INT_LIMITS[key]
+        vals.append(clean_int(cfg.get(key, default), default, minimum, maximum))
+    return tuple(vals)
+
+
+def gate_preset(cfg: dict) -> str:
+    """'background', 'away', or 'custom' if the three values match no preset."""
+    vals = gate_values(cfg)
+    for name, preset in GATE_PRESETS.items():
+        if vals == tuple(preset):
+            return name
+    return "custom"
+
+
+def apply_gate_preset(cfg: dict, name: str) -> dict:
+    vals = GATE_PRESETS[name]
+    for key, v in zip(GATE_KEYS, vals):
+        cfg[key] = v
+    return cfg
+
+
+def update_gate_settings(**values) -> dict:
+    """Change build-gate settings in the config file, keeping every other key
+    (including ones this app does not know). Returns the saved settings."""
+    cfg = load_config()
+    err = cfg.pop("_error", None)
+    if err:
+        # Never overwrite a file that does not parse: the user's edits would be lost.
+        raise ValueError(err)
+    for key, v in values.items():
+        if key not in GATE_KEYS:
+            raise KeyError(key)
+        cfg[key] = v
+    normalise(cfg)
+    save_config(cfg)
+    return cfg
 
 
 def load_config(create: bool = False) -> dict:
@@ -99,6 +187,7 @@ def load_config(create: bool = False) -> dict:
         if not isinstance(user, dict):
             raise ValueError("top level must be a JSON object")
         cfg.update(user)
+        normalise(cfg)
     except (OSError, ValueError) as e:
         cfg["_error"] = f"{path}: {e}"
     return cfg
@@ -108,7 +197,7 @@ def save_config(cfg: dict) -> None:
     """Write the config atomically (temp file + rename)."""
     path = paths.config_file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    clean = {k: v for k, v in cfg.items() if not k.startswith("_")}
+    clean = normalise({k: v for k, v in cfg.items() if not k.startswith("_")})
     tmp = path.with_suffix(".json.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(clean, f, indent=2)
